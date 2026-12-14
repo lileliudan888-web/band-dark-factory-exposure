@@ -287,6 +287,215 @@ def reset_state(body):
     return state
 
 
+def validate_exported_state(state):
+    """Reject snapshots that cannot have been emitted by this service."""
+    if not isinstance(state, dict):
+        validation()
+    exact(state, set(fresh_state()))
+    integer(state["format"], 1, 1)
+    highest = integer(state["highest_day"], 0)
+
+    for key in ("teams", "deployments", "tokens_current", "advisories", "plans", "idempotency"):
+        if not isinstance(state[key], dict):
+            validation()
+    for key in ("used_tokens", "releases", "scans", "changes", "exposures"):
+        if not isinstance(state[key], list):
+            validation()
+
+    callers = {}
+    team_tokens = set()
+    for team_id, team in state["teams"].items():
+        ident(team_id)
+        exact(team, {"team_id", "token"})
+        if team["team_id"] != team_id:
+            validation()
+        token = string(team["token"])
+        if token in team_tokens:
+            validation()
+        team_tokens.add(token)
+        callers[token] = {"kind": "team", "team_id": team_id}
+    role_tokens = {}
+    for role in ("feed", "scanner", "ops"):
+        token = string(state[role + "_token"])
+        if token in callers or token in role_tokens.values():
+            validation()
+        role_tokens[role] = token
+        callers[token] = {"kind": role}
+    if state["tokens_current"] != callers:
+        validation()
+    used = [string(token) for token in state["used_tokens"]]
+    if len(used) != len(set(used)) or not set(callers).issubset(used):
+        validation()
+
+    releases = set()
+    for release in state["releases"]:
+        exact(release, {"package", "version", "day"})
+        package(release["package"]); version(release["version"]); integer(release["day"], 0, highest)
+        pair = (release["package"], release["version"])
+        if pair in releases:
+            validation()
+        releases.add(pair)
+
+    for advisory_id, advisory in state["advisories"].items():
+        ident(advisory_id)
+        exact(advisory, {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"})
+        if advisory["advisory_id"] != advisory_id:
+            validation()
+        package(advisory["package"]); ranges_valid(advisory["ranges"])
+        integer(advisory["severity"], 0, 100); integer(advisory["likelihood"], 0, 1000)
+        published = integer(advisory["published_day"], 0, highest)
+        if advisory["exploited_day"] is not None:
+            integer(advisory["exploited_day"], published, highest)
+
+    for dep_id, dep in state["deployments"].items():
+        ident(dep_id)
+        exact(dep, {"deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day", "criticality_history", "windows_history"})
+        if dep["deployment_id"] != dep_id or dep["team_id"] not in state["teams"]:
+            validation()
+        integer(dep["criticality"], 1, 5)
+        if not isinstance(dep["windows"], list) or not dep["windows"]:
+            validation()
+        windows = [integer(item, 0, 6) for item in dep["windows"]]
+        if windows != sorted(set(windows)):
+            validation()
+        if not isinstance(dep["packages"], dict):
+            validation()
+        for name, ver in dep["packages"].items():
+            package(name); version(ver)
+            if (name, ver) not in releases:
+                validation()
+        for field, low, high, sorted_values in (("criticality_history", 1, 5, False), ("windows_history", 0, 6, True)):
+            history = dep[field]
+            if not isinstance(history, list) or not history:
+                validation()
+            last_day = -1
+            last_value = None
+            for row in history:
+                exact(row, {"day", "value"})
+                row_day = integer(row["day"], 0, highest)
+                if row_day < last_day or (last_day == -1 and row_day != 0):
+                    validation()
+                last_day = row_day
+                if field == "criticality_history":
+                    last_value = integer(row["value"], low, high)
+                else:
+                    if not isinstance(row["value"], list) or not row["value"]:
+                        validation()
+                    values = [integer(item, 0, 6) for item in row["value"]]
+                    if values != sorted(set(values)):
+                        validation()
+                    last_value = values
+            if field == "criticality_history" and last_value != dep["criticality"]:
+                validation()
+            if field == "windows_history" and last_value != dep["windows"]:
+                validation()
+        if dep["last_scan_day"] is not None:
+            integer(dep["last_scan_day"], 0, highest)
+
+    latest_scans = {}
+    reported_versions = set()
+    for scan in state["scans"]:
+        exact(scan, {"deployment_id", "day", "packages"})
+        if scan["deployment_id"] not in state["deployments"] or not isinstance(scan["packages"], dict):
+            validation()
+        integer(scan["day"], 0, highest)
+        for name, ver in scan["packages"].items():
+            package(name); version(ver)
+            if (name, ver) not in releases:
+                validation()
+            reported_versions.add((scan["deployment_id"], name, ver))
+        latest_scans[scan["deployment_id"]] = scan
+    for dep_id, dep in state["deployments"].items():
+        latest = latest_scans.get(dep_id)
+        if latest is None:
+            if dep["last_scan_day"] is not None or dep["packages"]:
+                validation()
+        elif dep["last_scan_day"] != latest["day"] or dep["packages"] != latest["packages"]:
+            validation()
+
+    for change in state["changes"]:
+        exact(change, {"deployment_id", "day", "values"})
+        if change["deployment_id"] not in state["deployments"] or not isinstance(change["values"], dict):
+            validation()
+        integer(change["day"], 0, highest)
+        exact(change["values"], set(), {"criticality", "windows"})
+        if not change["values"]:
+            validation()
+        if "criticality" in change["values"]:
+            integer(change["values"]["criticality"], 1, 5)
+        if "windows" in change["values"]:
+            values = change["values"]["windows"]
+            if not isinstance(values, list) or not values:
+                validation()
+            parsed = [integer(item, 0, 6) for item in values]
+            if parsed != sorted(set(parsed)):
+                validation()
+
+    for exposure in state["exposures"]:
+        exact(exposure, {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"})
+        if exposure["deployment_id"] not in state["deployments"] or exposure["advisory_id"] not in state["advisories"]:
+            validation()
+        advisory = state["advisories"][exposure["advisory_id"]]
+        if exposure["package"] != advisory["package"]:
+            validation()
+        version(exposure["version"])
+        if (exposure["deployment_id"], exposure["package"], exposure["version"]) not in reported_versions:
+            validation()
+        opened = integer(exposure["opened_day"], 0, highest)
+        offset = 7 if advisory["severity"] >= 90 else 30 if advisory["severity"] >= 70 else 90 if advisory["severity"] >= 40 else 180
+        if integer(exposure["fix_by"], 0) != opened + offset:
+            validation()
+        if exposure["closed_day"] is not None:
+            integer(exposure["closed_day"], opened, highest)
+        else:
+            latest = latest_scans.get(exposure["deployment_id"])
+            if latest is None or latest["packages"].get(exposure["package"]) != exposure["version"]:
+                validation()
+
+    for key, plan in state["plans"].items():
+        if not isinstance(key, str) or not key.isdigit():
+            validation()
+        day = integer(plan.get("day") if isinstance(plan, dict) else None, 0, highest)
+        if key != str(day):
+            validation()
+        exact(plan, {"day", "slots", "upgrades"})
+        slots = integer(plan["slots"], 0, 1000)
+        if not isinstance(plan["upgrades"], list) or len(plan["upgrades"]) > slots:
+            validation()
+        seen = set()
+        for upgrade in plan["upgrades"]:
+            exact(upgrade, {"deployment_id", "package", "version"})
+            dep_id, name, ver = ident(upgrade["deployment_id"]), package(upgrade["package"]), upgrade["version"]
+            version(ver)
+            pair = (dep_id, name)
+            if dep_id not in state["deployments"] or pair in seen or (name, ver) not in releases:
+                validation()
+            seen.add(pair)
+
+    allowed_paths = ("/tokens", "/releases", "/advisories", "/plans")
+    for digest, entry in state["idempotency"].items():
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            validation()
+        exact(entry, {"request", "status", "body"})
+        exact(entry["request"], {"path", "body"})
+        path, request_body = entry["request"]["path"], entry["request"]["body"]
+        if not isinstance(path, str) or not isinstance(request_body, dict):
+            validation()
+        path_match = None
+        if path not in allowed_paths:
+            for pattern in (r"/advisories/([^/]+)/exploited", r"/deployments/([^/]+)/(scans|changes)"):
+                path_match = re.fullmatch(pattern, path)
+                if path_match:
+                    break
+            if not path_match:
+                validation()
+            ident(path_match.group(1))
+        body_schema(path, request_body)
+        integer(entry["status"], 200, 599)
+        if not isinstance(entry["body"], dict):
+            validation()
+
+
 def body_schema(path, body):
     if path == "/tokens":
         exact(body, {"token", "day"}, {"role", "feed", "scanner", "team_id"})
@@ -302,6 +511,8 @@ def body_schema(path, body):
                 validation()
         elif "team_id" not in body or "feed" in body and body["feed"] is not True or "scanner" in body and body["scanner"] is not True:
             validation()
+        if "team_id" in body:
+            ident(body["team_id"])
         string(body["token"]); day_of(body)
     elif path == "/releases":
         exact(body, {"package", "version", "day"}); package(body["package"]); version(body["version"]); day_of(body)
@@ -398,13 +609,11 @@ def process(method, path, query, headers, raw_body):
             exact(body, {"format", "state", "sha256"})
             if body["format"] != "exposure-state-v1" or not isinstance(body["state"], dict) or body["state"].get("format") != 1:
                 validation()
+            new_state = body["state"]
+            validate_exported_state(new_state)
             if not isinstance(body["sha256"], str) or hashlib.sha256(canonical(body["state"]).encode()).hexdigest() != body["sha256"]:
                 validation()
-            new_state = body["state"]
-            expected = set(fresh_state())
-            if set(new_state) != expected or not isinstance(new_state.get("deployments"), dict) or not isinstance(new_state.get("teams"), dict):
-                validation()
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, ValueError, OverflowError):
             validation()
         save_state(new_state)
         STATE = new_state

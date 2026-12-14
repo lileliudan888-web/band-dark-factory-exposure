@@ -1,5 +1,24 @@
 # Factory
-Three seats in one BAND Desktop room: planner, builder, checker.
-Flow: job brief -> planner emits staged plan with acceptance checks -> builder implements smallest passing slice, posts evidence (commands + outputs) -> checker independently re-runs checks, files defects or accepts -> repeat until all stages pass or budget ends. Human only supplies the job and accepts/rejects final handover.
-Seats: planner owns decomposition; builder owns implementation; checker owns independent verification. Handoffs are @handle messages carrying the whole task, criteria, and evidence.
-Costs/time/model spend: recorded at packaging from usage.json.
+
+## Seats and setup
+
+This factory uses three Band seats. All report the GPT-6 model. The planner and checker use the Codex App Server harness; the builder uses Codex App Server as confirmed in the room. Their generic responsibilities are in `mandates/planner.md`, `mandates/builder.md`, and `mandates/checker.md`.
+
+The seats share one Band room and one result repository. The planner turns each brief into ordered work with checks, the builder implements and commits one assigned stage, and the checker independently reviews the committed revision. A stage handoff includes the complete task and requirements so the receiving seat can start without searching earlier chat.
+
+## Design choices
+
+- Keep planning, implementation, and independent checking with separate seats. This makes ownership clear and lets review test the submitted revision without taking over its implementation.
+- Keep the service in a self-contained stage folder. Each stage must carry its own build and run instructions.
+- Resolve implementation choices from the supplied specification. Do not read hidden or later-stage checks to shape the service.
+- Route review defects back to the builder with the request, expected result, observed result, and revision. The checker then repeats the reproduction against the new commit.
+
+## Failure handling and current review
+
+The checker found two malformed state-transfer documents that the initial service revisions accepted. The builder corrected import validation in revision `630e9c9eac896c6f4e500eae8a0340b20791bc00`. The checker re-ran both malformed-document cases from a clean clone: each returned `422` and left exported state unchanged. A valid rich export/import returned `204` and reproduced the same export. No further HTTP defect was reported.
+
+The required Docker build and runtime-network isolation check remain unverified. Both builder and checker environments lack `/var/run/docker.sock`, so they cannot build or start the submitted image. The full session archive `room.json` also remains to be downloaded from Band Console before the repository is a complete submission package.
+
+## Cost and time
+
+The seats reported GPT-6. No token counts, model spend, or per-seat elapsed-time measurements were captured for this run; no numerical estimate is claimed here.
