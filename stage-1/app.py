@@ -1,0 +1,621 @@
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+
+STATE_PATH = os.environ.get("STATE_FILE", "/data/state.json")
+LOCK = threading.RLock()
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def fresh_state():
+    return {"format": 1, "teams": {}, "deployments": {}, "feed_token": "", "scanner_token": "", "ops_token": "",
+            "tokens_current": {}, "used_tokens": [], "releases": [], "advisories": {}, "scans": [], "changes": [],
+            "exposures": [], "plans": {}, "highest_day": 0, "idempotency": {}}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def save_state(state):
+    directory = os.path.dirname(STATE_PATH) or "."
+    os.makedirs(directory, exist_ok=True)
+    raw = (canonical(state) + "\n").encode()
+    fd, temp = tempfile.mkstemp(prefix=".state-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, STATE_PATH)
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as src:
+            value = json.load(src)
+        if value.get("format") == 1:
+            return value
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    state = fresh_state()
+    save_state(state)
+    return state
+
+
+STATE = load_state()
+
+
+class Fault(Exception):
+    def __init__(self, status, code, message):
+        self.status, self.code, self.message = status, code, message
+
+
+def fail(status, code, message):
+    raise Fault(status, code, message)
+
+
+def validation(message="Request body is invalid"):
+    fail(422, "validation_failed", message)
+
+
+def not_found():
+    fail(404, "not_found", "Resource not found")
+
+
+def exact(obj, required, optional=()):
+    if not isinstance(obj, dict) or set(obj) - set(required) - set(optional) or set(required) - set(obj):
+        validation()
+
+
+def string(value, pattern=None, nonempty=True):
+    if not isinstance(value, str) or (nonempty and not value) or (pattern and not pattern.fullmatch(value)):
+        validation()
+    return value
+
+
+def integer(value, low=None, high=None):
+    if isinstance(value, bool) or not isinstance(value, int) or (low is not None and value < low) or (high is not None and value > high):
+        validation()
+    return value
+
+
+def version(value):
+    if not isinstance(value, str):
+        validation("Invalid version")
+    match = VERSION_RE.fullmatch(value)
+    if not match:
+        validation("Invalid version")
+    return tuple(int(part) for part in match.groups())
+
+
+def package(value):
+    return string(value, PACKAGE_RE)
+
+
+def ident(value):
+    return string(value, ID_RE)
+
+
+def ranges_valid(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 10:
+        validation()
+    result = []
+    for item in value:
+        exact(item, {"introduced", "fixed"})
+        intro, fixed = item["introduced"], item["fixed"]
+        if intro is not None:
+            version(intro)
+        if fixed is not None:
+            version(fixed)
+        if intro is not None and fixed is not None and version(intro) >= version(fixed):
+            validation()
+        result.append({"introduced": intro, "fixed": fixed})
+    return result
+
+
+def in_range(ver, ranges):
+    current = version(ver)
+    return any((r["introduced"] is None or current >= version(r["introduced"])) and
+               (r["fixed"] is None or current < version(r["fixed"])) for r in ranges)
+
+
+def error_body(code, message):
+    return {"error": {"code": code, "message": message}}
+
+
+def response(status, body=None):
+    return status, body
+
+
+def day_of(body):
+    if "day" not in body:
+        validation()
+    return integer(body["day"], 0)
+
+
+def deployment_view(state, dep):
+    return {"deployment_id": dep["deployment_id"], "team_id": dep["team_id"], "criticality": dep["criticality"],
+            "windows": dep["windows"], "packages": [{"package": p, "version": v} for p, v in sorted(dep["packages"].items())],
+            "last_scan_day": dep["last_scan_day"]}
+
+
+def advisory_view(advisory):
+    return {"advisory_id": advisory["advisory_id"], "package": advisory["package"], "ranges": advisory["ranges"],
+            "severity": advisory["severity"], "likelihood": advisory["likelihood"],
+            "published_day": advisory["published_day"], "exploited_day": advisory["exploited_day"]}
+
+
+def reconcile(state, day, deployment_ids=None):
+    allowed = set(deployment_ids) if deployment_ids is not None else set(state["deployments"])
+    for dep_id in sorted(allowed):
+        dep = state["deployments"][dep_id]
+        for adv_id in sorted(state["advisories"]):
+            adv = state["advisories"][adv_id]
+            present = dep["packages"].get(adv["package"])
+            match = present is not None and in_range(present, adv["ranges"])
+            opened = next((e for e in reversed(state["exposures"]) if e["deployment_id"] == dep_id and e["advisory_id"] == adv_id and e["closed_day"] is None), None)
+            if match and opened is None:
+                offset = 7 if adv["severity"] >= 90 else 30 if adv["severity"] >= 70 else 90 if adv["severity"] >= 40 else 180
+                state["exposures"].append({"deployment_id": dep_id, "advisory_id": adv_id, "package": adv["package"],
+                                           "version": present, "opened_day": day, "fix_by": day + offset, "closed_day": None})
+            elif match and opened is not None:
+                opened["version"] = present
+            elif not match and opened is not None:
+                opened["closed_day"] = day
+
+
+def exposure_view(state, e, day=None):
+    adv = state["advisories"][e["advisory_id"]]
+    at = state["highest_day"] if day is None else day
+    return {"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"], "package": e["package"],
+            "version": e["version"], "opened_day": e["opened_day"], "fix_by": e["fix_by"],
+            "exploited": adv["exploited_day"] is not None, "overdue": at > e["fix_by"]}
+
+
+def criticality_at(dep, day):
+    value = dep["criticality_history"][0]["value"]
+    for row in dep["criticality_history"]:
+        if row["day"] <= day:
+            value = row["value"]
+        else:
+            break
+    return value
+
+
+def windows_at(dep, day):
+    value = dep["windows_history"][0]["value"]
+    for row in dep["windows_history"]:
+        if row["day"] <= day:
+            value = row["value"]
+        else:
+            break
+    return value
+
+
+def weight(state, e, day):
+    dep = state["deployments"][e["deployment_id"]]
+    adv = state["advisories"][e["advisory_id"]]
+    return (criticality_at(dep, day) * adv["severity"] * (10 if adv["exploited_day"] is not None and adv["exploited_day"] <= day else 1)
+            * (5 if day > e["fix_by"] else 1))
+
+
+def make_plan(state, day, slots):
+    candidates = {}
+    opened = [e for e in state["exposures"] if e["closed_day"] is None and e["opened_day"] <= day]
+    for dep_id, dep in state["deployments"].items():
+        if day % 7 not in windows_at(dep, day):
+            continue
+        open_for_dep = [e for e in opened if e["deployment_id"] == dep_id]
+        for pkg, current_text in dep["packages"].items():
+            current = version(current_text)
+            releases = sorted((r for r in state["releases"] if r["package"] == pkg and version(r["version"]) > current), key=lambda r: (version(r["version"]), r["day"]))
+            for release in releases:
+                version_text = release["version"]
+                closing = [e for e in open_for_dep if e["package"] == pkg and not in_range(version_text, state["advisories"][e["advisory_id"]]["ranges"])]
+                benefit = sum(weight(state, e, day) for e in closing)
+                if benefit:
+                    candidates[(dep_id, pkg, version_text)] = benefit
+    upgrades = []
+    used = set()
+    while len(upgrades) < slots:
+        viable = [(benefit, key) for key, benefit in candidates.items() if (key[0], key[1]) not in used]
+        if not viable:
+            break
+        best_benefit = max(x[0] for x in viable)
+        # Stable lexical tie break, then prefer the oldest version for equal outcomes.
+        key = min((k for b, k in viable if b == best_benefit), key=lambda k: (k[0], k[1], version(k[2])))
+        upgrades.append({"deployment_id": key[0], "package": key[1], "version": key[2]})
+        used.add((key[0], key[1]))
+    return {"day": day, "slots": slots, "upgrades": upgrades}
+
+
+def reset_state(body):
+    exact(body, {"teams", "deployments", "feed_token", "scanner_token", "ops_token"})
+    if not isinstance(body["teams"], list) or not isinstance(body["deployments"], list):
+        validation()
+    state = fresh_state()
+    tokens = []
+    for row in body["teams"]:
+        exact(row, {"team_id", "token"})
+        team_id, token = ident(row["team_id"]), string(row["token"])
+        if team_id in state["teams"]:
+            validation()
+        state["teams"][team_id] = {"team_id": team_id, "token": token}
+        state["tokens_current"][token] = {"kind": "team", "team_id": team_id}
+        tokens.append(token)
+    for row in body["deployments"]:
+        exact(row, {"deployment_id", "team_id", "criticality", "windows"})
+        dep_id, team_id = ident(row["deployment_id"]), ident(row["team_id"])
+        crit, windows = integer(row["criticality"], 1, 5), row["windows"]
+        if dep_id in state["deployments"] or team_id not in state["teams"]:
+            validation()
+        if not isinstance(windows, list) or not windows:
+            validation()
+        windows = [integer(w, 0, 6) for w in windows]
+        if len(set(windows)) != len(windows):
+            validation()
+        state["deployments"][dep_id] = {"deployment_id": dep_id, "team_id": team_id, "criticality": crit,
+            "windows": sorted(windows), "packages": {}, "last_scan_day": None,
+            "criticality_history": [{"day": 0, "value": crit}], "windows_history": [{"day": 0, "value": sorted(windows)}]}
+    for key, role in (("feed_token", "feed"), ("scanner_token", "scanner"), ("ops_token", "ops")):
+        token = string(body[key])
+        if token in tokens:
+            validation()
+        tokens.append(token)
+        state[key] = token
+        state["tokens_current"][token] = {"kind": role}
+    if len(tokens) != len(set(tokens)):
+        validation()
+    state["used_tokens"] = tokens[:]
+    return state
+
+
+def body_schema(path, body):
+    if path == "/tokens":
+        exact(body, {"token", "day"}, {"role", "feed", "scanner", "team_id"})
+        named = sum(k in body for k in ("role", "feed", "scanner"))
+        if named != 1:
+            validation()
+        if "role" in body:
+            if body["role"] not in ("feed", "scanner", "team"):
+                validation()
+            if body["role"] == "team" and "team_id" not in body:
+                validation()
+            if body["role"] != "team" and "team_id" in body:
+                validation()
+        elif "team_id" not in body or "feed" in body and body["feed"] is not True or "scanner" in body and body["scanner"] is not True:
+            validation()
+        string(body["token"]); day_of(body)
+    elif path == "/releases":
+        exact(body, {"package", "version", "day"}); package(body["package"]); version(body["version"]); day_of(body)
+    elif path == "/advisories":
+        exact(body, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+        ident(body["advisory_id"]); package(body["package"]); ranges_valid(body["ranges"])
+        integer(body["severity"], 0, 100); integer(body["likelihood"], 0, 1000); day_of(body)
+    elif path.endswith("/exploited"):
+        exact(body, {"day"}); day_of(body)
+    elif path.endswith("/scans"):
+        exact(body, {"day", "packages"}); day_of(body)
+        if not isinstance(body["packages"], list): validation()
+        seen = set()
+        for row in body["packages"]:
+            exact(row, {"package", "version"}); package(row["package"]); version(row["version"])
+            if row["package"] in seen: validation()
+            seen.add(row["package"])
+    elif path.endswith("/changes"):
+        exact(body, {"day"}, {"criticality", "windows"}); day_of(body)
+        if len(set(body) & {"criticality", "windows"}) == 0: validation()
+        if "criticality" in body: integer(body["criticality"], 1, 5)
+        if "windows" in body:
+            w = body["windows"]
+            if not isinstance(w, list) or not w: validation()
+            [integer(x, 0, 6) for x in w]
+            if len(set(w)) != len(w): validation()
+    elif path == "/plans":
+        exact(body, {"day", "slots"}); day_of(body); integer(body["slots"], 0, 1000)
+    else:
+        validation()
+
+
+def route_match(path):
+    patterns = [
+        ("POST", re.compile(r"^/advisories/([^/]+)/exploited$"), "exploited"),
+        ("POST", re.compile(r"^/deployments/([^/]+)/scans$"), "scans"),
+        ("POST", re.compile(r"^/deployments/([^/]+)/changes$"), "changes"),
+        ("GET", re.compile(r"^/deployments/([^/]+)$"), "deployment"),
+        ("GET", re.compile(r"^/advisories/([^/]+)$"), "advisory"),
+    ]
+    for method, pat, kind in patterns:
+        match = pat.fullmatch(path)
+        if match:
+            return method, kind, match.group(1)
+    return None
+
+
+def caller_from_token(state, headers):
+    auth = headers.get("Authorization", "")
+    if not auth.startswith("Bearer ") or auth[7:] not in state["tokens_current"]:
+        fail(401, "unauthenticated", "A valid bearer token is required")
+    return state["tokens_current"][auth[7:]]
+
+
+def allowed(caller, roles):
+    if caller["kind"] not in roles:
+        fail(403, "forbidden", "Caller is not allowed to perform this operation")
+
+
+def path_id_check(state, kind, path_id):
+    if kind in ("deployment", "scans", "changes"):
+        if path_id not in state["deployments"]: not_found()
+    if kind in ("advisory", "exploited"):
+        if path_id not in state["advisories"]: not_found()
+
+
+def team_owns(caller, dep):
+    if caller["kind"] == "team" and caller["team_id"] != dep["team_id"]:
+        not_found()
+
+
+def process(method, path, query, headers, raw_body):
+    global STATE
+    state = STATE
+    if method == "GET" and path == "/health":
+        return 200, {"status": "ok"}
+    if method == "POST" and path == "/_test/reset":
+        try:
+            body = json.loads(raw_body or b"{}")
+            new_state = reset_state(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            validation()
+        new_state["highest_day"] = 0
+        save_state(new_state)
+        STATE = new_state
+        return 204, None
+    if method == "GET" and path == "/_test/export":
+        snapshot = json.loads(canonical(state))
+        digest = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
+        return 200, {"format": "exposure-state-v1", "state": snapshot, "sha256": digest}
+    if method == "POST" and path == "/_test/import":
+        try:
+            body = json.loads(raw_body or b"{}")
+            exact(body, {"format", "state", "sha256"})
+            if body["format"] != "exposure-state-v1" or not isinstance(body["state"], dict) or body["state"].get("format") != 1:
+                validation()
+            if not isinstance(body["sha256"], str) or hashlib.sha256(canonical(body["state"]).encode()).hexdigest() != body["sha256"]:
+                validation()
+            new_state = body["state"]
+            expected = set(fresh_state())
+            if set(new_state) != expected or not isinstance(new_state.get("deployments"), dict) or not isinstance(new_state.get("teams"), dict):
+                validation()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            validation()
+        save_state(new_state)
+        STATE = new_state
+        return 204, None
+
+    caller = caller_from_token(state, headers)
+    route = route_match(path)
+    if method == "POST" and path in ("/tokens", "/releases", "/advisories", "/plans"):
+        kind, path_id = path[1:], None
+    elif method == "GET" and path in ("/exposures", "/summary"):
+        kind, path_id = path[1:], None
+    elif route:
+        expected_method, kind, path_id = route
+        if method != expected_method:
+            fail(404, "not_found", "Resource not found")
+    else:
+        # Authorization is still checked before reporting an unknown API path.
+        fail(404, "not_found", "Resource not found")
+
+    roles = {"tokens": ("ops",), "releases": ("feed",), "advisories": ("feed",), "exploited": ("feed",),
+             "scans": ("scanner",), "changes": ("ops",), "plans": ("ops",), "deployment": ("team", "ops"),
+             "advisory": ("ops",), "exposures": ("team", "ops"), "summary": ("ops",)}
+    if method == "GET" and path == "/exposures": kind = "exposures"
+    if method == "GET" and path == "/summary": kind = "summary"
+    if kind not in roles:
+        fail(404, "not_found", "Resource not found")
+    allowed(caller, roles[kind])
+    if path_id is not None:
+        ident(path_id)
+        path_id_check(state, kind, path_id)
+        if kind == "deployment": team_owns(caller, state["deployments"][path_id])
+
+    if method == "GET":
+        if kind == "deployment":
+            return 200, {"deployment": deployment_view(state, state["deployments"][path_id])}
+        if kind == "advisory":
+            return 200, {"advisory": advisory_view(state["advisories"][path_id])}
+        if kind == "summary":
+            open_rows = [e for e in state["exposures"] if e["closed_day"] is None]
+            views = [exposure_view(state, e) for e in open_rows]
+            return 200, {"day": state["highest_day"], "open_exposures": len(views),
+                         "overdue": sum(v["overdue"] for v in views), "exploited_open": sum(v["exploited"] for v in views),
+                         "risk": sum(weight(state, e, state["highest_day"]) for e in open_rows)}
+        if kind == "exposures":
+            q = query
+            if set(q) - {"deployment_id", "limit", "after"} or any(len(v) != 1 for v in q.values()): validation()
+            dep_filter = q.get("deployment_id", [None])[0]
+            if dep_filter is not None:
+                ident(dep_filter)
+                if dep_filter not in state["deployments"]: not_found()
+                team_owns(caller, state["deployments"][dep_filter])
+            limit = integer(int(q.get("limit", ["100"])[0]) if q.get("limit", ["100"])[0].isdigit() else None, 1, 500)
+            after = q.get("after", [None])[0]
+            if after is not None:
+                parts = after.split("/")
+                if len(parts) != 2 or not all(ID_RE.fullmatch(x) for x in parts): validation()
+            rows = [e for e in state["exposures"] if e["closed_day"] is None and (dep_filter is None or e["deployment_id"] == dep_filter)
+                    and (caller["kind"] == "ops" or state["deployments"][e["deployment_id"]]["team_id"] == caller["team_id"])]
+            rows.sort(key=lambda e: (e["deployment_id"], e["advisory_id"]))
+            if after is not None: rows = [e for e in rows if (e["deployment_id"], e["advisory_id"]) > tuple(parts)]
+            page = rows[:limit]
+            return 200, {"exposures": [exposure_view(state, e) for e in page], "has_more": len(rows) > len(page)}
+
+    # All remaining operations are idempotent POSTs.
+    if method != "POST": fail(404, "not_found", "Resource not found")
+    try:
+        body = json.loads(raw_body or b"")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        validation()
+    if not isinstance(body, dict): validation()
+    body_schema(path, body)
+    key = headers.get("Idempotency-Key")
+    if path not in ("/_test/reset", " /_test/import"):
+        key = string(key, None) if key is not None else None
+        if key is None or not 1 <= len(key) <= 200: validation("A valid Idempotency-Key is required")
+    caller_id = caller["kind"] + (":" + caller["team_id"] if caller["kind"] == "team" else "")
+    idem_key = hashlib.sha256((caller_id + "\0" + key).encode()).hexdigest()
+    fingerprint = {"path": path, "body": body}
+    old = state["idempotency"].get(idem_key)
+    if old:
+        if old["request"] != fingerprint:
+            fail(409, "idempotency_key_reuse", "Idempotency key was already used for another request")
+        return old["status"], old["body"]
+    d = body["day"]
+    if d < state["highest_day"]:
+        result = (409, error_body("stale_time", "Request day is earlier than the highest accepted day"))
+        state["idempotency"][idem_key] = {"request": fingerprint, "status": result[0], "body": result[1]}
+        save_state(state)
+        return result
+
+    try:
+        result = mutate(state, kind, path_id, body, caller)
+    except Fault as exc:
+        result = (exc.status, error_body(exc.code, exc.message))
+    if result[0] in (200, 201):
+        state["highest_day"] = max(state["highest_day"], d)
+    state["idempotency"][idem_key] = {"request": fingerprint, "status": result[0], "body": result[1]}
+    save_state(state)
+    return result
+
+
+def mutate(state, kind, path_id, body, caller):
+    day = body["day"]
+    if kind == "tokens":
+        token = body["token"]
+        if token in state["used_tokens"]: fail(409, "token_taken", "Token has already been used")
+        if "role" in body:
+            role = body["role"]
+            if role == "team":
+                team_id = body["team_id"]
+                if team_id not in state["teams"]: not_found()
+                state["teams"][team_id]["token"] = token
+                caller_data = {"kind": "team", "team_id": team_id}
+            else:
+                state[role + "_token"] = token
+                caller_data = {"kind": role}
+        elif "feed" in body:
+            state["feed_token"] = token; caller_data = {"kind": "feed"}
+        elif "scanner" in body:
+            state["scanner_token"] = token; caller_data = {"kind": "scanner"}
+        else:
+            team_id = body["team_id"]
+            if team_id not in state["teams"]: not_found()
+            state["teams"][team_id]["token"] = token; caller_data = {"kind": "team", "team_id": team_id}
+        old_tokens = [t for t, c in state["tokens_current"].items() if c == caller_data]
+        for old in old_tokens: del state["tokens_current"][old]
+        state["tokens_current"][token] = caller_data
+        state["used_tokens"].append(token)
+        return 200, {"token": {"team_id": caller_data["team_id"], "day": day} if caller_data["kind"] == "team" else {"role": caller_data["kind"], "day": day}}
+    if kind == "releases":
+        pkg, ver = body["package"], body["version"]
+        if any(r["package"] == pkg and r["version"] == ver for r in state["releases"]): fail(409, "already_released", "Release already exists")
+        state["releases"].append({"package": pkg, "version": ver, "day": day})
+        state["releases"].sort(key=lambda r: (r["package"], version(r["version"]), r["day"]))
+        return 201, {"release": {"package": pkg, "version": ver, "day": day}}
+    if kind == "advisories":
+        adv_id = body["advisory_id"]
+        if adv_id in state["advisories"]: fail(409, "already_exists", "Advisory already exists")
+        adv = {"advisory_id": adv_id, "package": body["package"], "ranges": body["ranges"], "severity": body["severity"],
+               "likelihood": body["likelihood"], "published_day": day, "exploited_day": None}
+        state["advisories"][adv_id] = adv
+        reconcile(state, day)
+        return 201, {"advisory": advisory_view(adv)}
+    if kind == "exploited":
+        adv = state["advisories"][path_id]
+        if adv["exploited_day"] is not None: fail(409, "already_exploited", "Advisory is already flagged as exploited")
+        adv["exploited_day"] = day
+        return 200, {"advisory": advisory_view(adv)}
+    if kind == "scans":
+        dep = state["deployments"][path_id]
+        packages = {}
+        for row in body["packages"]:
+            if not any(r["package"] == row["package"] and r["version"] == row["version"] for r in state["releases"]):
+                fail(409, "unknown_release", "Package version has not been released")
+            packages[row["package"]] = row["version"]
+        dep["packages"] = packages; dep["last_scan_day"] = day
+        state["scans"].append({"deployment_id": path_id, "day": day, "packages": packages})
+        reconcile(state, day, [path_id])
+        return 200, {"deployment": deployment_view(state, dep)}
+    if kind == "changes":
+        dep = state["deployments"][path_id]
+        if "criticality" in body:
+            dep["criticality"] = body["criticality"]
+            dep["criticality_history"].append({"day": day, "value": body["criticality"]})
+        if "windows" in body:
+            dep["windows"] = sorted(body["windows"])
+            dep["windows_history"].append({"day": day, "value": sorted(body["windows"])})
+        state["changes"].append({"deployment_id": path_id, "day": day, "values": {k: body[k] for k in ("criticality", "windows") if k in body}})
+        return 200, {"deployment": deployment_view(state, dep)}
+    if kind == "plans":
+        if str(day) in state["plans"]: fail(409, "already_planned", "A plan already exists for this day")
+        plan = make_plan(state, day, body["slots"])
+        state["plans"][str(day)] = plan
+        return 201, {"plan": plan}
+    validation()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args):
+        pass
+    def do_GET(self): self.dispatch()
+    def do_POST(self): self.dispatch()
+    def dispatch(self):
+        global STATE
+        parsed = urlsplit(self.path)
+        try:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                validation()
+            if length < 0 or length > 64_000_000: validation()
+            raw = self.rfile.read(length) if length else b""
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            with LOCK:
+                status, body = process(self.command, parsed.path, query, self.headers, raw)
+        except Fault as exc:
+            status, body = exc.status, error_body(exc.code, exc.message)
+        except Exception:
+            status, body = 500, error_body("internal_error", "Internal server error")
+        payload = b"" if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+        self.send_response(status)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.close_connection = True
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if payload: self.wfile.write(payload)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
