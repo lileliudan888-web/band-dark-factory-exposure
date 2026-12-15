@@ -17,8 +17,8 @@ The seats share one Band room and one result repository. The planner turns each 
 
 The checker found two malformed state-transfer documents that the initial service revisions accepted. The builder corrected import validation in revision `630e9c9eac896c6f4e500eae8a0340b20791bc00`. The checker re-ran both malformed-document cases from a clean clone: each returned `422` and left exported state unchanged. A valid rich export/import returned `204` and reproduced the same export. No further HTTP defect was reported.
 
-The required Docker build and runtime-network isolation check remain unverified. Both builder and checker environments lack `/var/run/docker.sock`, so they cannot build or start the submitted image. The full session archive `room.json` also remains to be downloaded from Band Console before the repository is a complete submission package.
+Stage 4 was checker-accepted with 59 direct HTTP checks and 17 cross-stage transfer checks passing, and a Buildah image build succeeded. Runtime network isolation in a clean container remains unverified (host storage-driver limits), and is not claimed. The full session archive is committed as `room.json`.
 
 ## Cost and time
 
-The seats reported GPT-6. No token counts, model spend, or per-seat elapsed-time measurements were captured for this run; no numerical estimate is claimed here.
+Token usage is reported in `usage.json` (harness usage over the seat session logs): gpt-6-luna 338,119 output tokens in 3 sessions; gpt-6.1-sol 600,604 output tokens in 3 sessions. No monetary spend figure is claimed.
