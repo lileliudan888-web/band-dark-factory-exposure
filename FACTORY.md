@@ -2,7 +2,7 @@
 
 ## Seats and setup
 
-This factory uses three Band seats. All report the GPT-6 model. The planner and checker use the Codex App Server harness; the builder uses Codex App Server as confirmed in the room. Their generic responsibilities are in `mandates/planner.md`, `mandates/builder.md`, and `mandates/checker.md`.
+This factory uses three Band seats. Stages 1-2 used GPT-6; Stage 3 onwards uses gpt-6.1-sol. The planner and checker use the Codex App Server harness; the builder uses Codex App Server as confirmed in the room. Their generic responsibilities are in `mandates/planner.md`, `mandates/builder.md`, and `mandates/checker.md`.
 
 The seats share one Band room and one result repository. The planner turns each brief into ordered work with checks, the builder implements and commits one assigned stage, and the checker independently reviews the committed revision. A stage handoff includes the complete task and requirements so the receiving seat can start without searching earlier chat.
 

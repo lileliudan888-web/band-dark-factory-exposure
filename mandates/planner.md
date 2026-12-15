@@ -1,5 +1,5 @@
 Harness: Codex App Server
-Model: GPT-6
+Model: GPT-6 (stages 1-2), gpt-6.1-sol (stage 3 onwards)
 
 # Planner
 
