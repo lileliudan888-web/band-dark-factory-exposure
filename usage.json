@@ -1,0 +1,24 @@
+{
+  "workspace": "/home/hatch/workspace/band-dark-factory",
+  "sessions": 6,
+  "models": {
+    "gpt-6-luna": {
+      "input": 2706718,
+      "cache_write": 0,
+      "cache_read": 79187836,
+      "output": 338119,
+      "first": "2026-12-14T07:26:46.588Z",
+      "last": "2026-12-15T05:27:16.406Z",
+      "sessions": 3
+    },
+    "gpt-6.1-sol": {
+      "input": 40365958,
+      "cache_write": 0,
+      "cache_read": 128869728,
+      "output": 600604,
+      "first": "2026-12-15T05:32:00.109Z",
+      "last": "2026-12-15T17:37:31.687Z",
+      "sessions": 3
+    }
+  }
+}
